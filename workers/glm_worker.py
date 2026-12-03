@@ -10,7 +10,7 @@ genera registros dobles.
 
 Requisitos (una vez):   python3 -m pip install --user h5py numpy
 
-Uso normal (cada 5 minutos, revisa los últimos 20 minutos):
+Uso normal (cada 5 minutos; continúa desde el último archivo procesado, hasta 6 h atrás):
     python3 glm_worker.py URL_API CLAVE_GLM
 
 Recuperar un periodo pasado (hora local de Costa Rica, UTC-6 salvo que indique --utc-offset):
@@ -29,7 +29,8 @@ except ImportError:
 
 BUCKET = os.environ.get("CLIMATECCH_GLM_BUCKET", "https://noaa-goes19.s3.amazonaws.com")
 UA = "Climatecch-GLM/2.0"
-LIVE_LOOKBACK_MIN = 20      # GitHub Actions puede retrasar el cron; los duplicados se descartan en el plugin
+LIVE_LOOKBACK_MIN = 20      # primera ejecución sin cursor
+MAX_CATCHUP_H = 6           # si GitHub se retrasa, se recupera desde el cursor hasta 6 h atrás (sin perder descargas)
 MAX_BACKFILL_H = 36         # límite de seguridad por ejecución de recuperación
 WORKERS = 8                 # descargas en paralelo
 
@@ -135,7 +136,16 @@ def main():
 
     sep = "&" if "?" in a.api else "?"
     hdr = {"X-Worker-Key": a.key, "Content-Type": "application/json"}
-    info = json.loads(http(f"{a.api}{sep}action=glm_locations", headers=hdr))
+    def report(**extra):
+        try:
+            http(f"{a.api}{sep}action=glm_ingest", headers=hdr, data=json.dumps({"strikes": [], **extra}).encode(), tries=2)
+        except Exception:
+            pass
+    try:
+        info = json.loads(http(f"{a.api}{sep}action=glm_locations", headers=hdr))
+    except Exception as e:
+        sys.exit(f"No se pudo conectar con WordPress ({e}). Revise el secret CLIMATECCH_API_URL, la clave del detector "
+                 f"y que el firewall del hosting no bloquee las solicitudes de GitHub.")
     locs = info.get("locations") or []
     radius = float(info.get("radius_km") or 50)
     if not locs:
@@ -151,39 +161,56 @@ def main():
             sys.exit(f"El periodo supera {MAX_BACKFILL_H} h. Divídalo en partes.")
         mode = "recuperacion"
     else:
-        since, until, mode = now - timedelta(minutes=LIVE_LOOKBACK_MIN), now, "live"
+        # Continúa desde el último archivo procesado (cursor guardado en WordPress), aunque GitHub haya retrasado la ejecución.
+        since, mode = now - timedelta(minutes=LIVE_LOOKBACK_MIN), "live"
+        cur = info.get("cursor")
+        if cur:
+            c = datetime.strptime(cur, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc) - timedelta(seconds=1)
+            since = max(min(c, since), now - timedelta(hours=float(info.get("max_catchup_h") or MAX_CATCHUP_H)))
+        until = now
 
     hours, h = [], since.replace(minute=0, second=0, microsecond=0)
     while h <= until:
         hours.append(h); h += timedelta(hours=1)
-    keys = []
+    keys, list_ok = [], False
     for h in hours:
         try:
-            keys += list_keys(h)
+            keys += list_keys(h); list_ok = True
         except Exception as e:
             print("No se pudo listar", h.isoformat(), e)
     keys = sorted(k for k in keys if k.endswith(".nc") and since <= start_time(k) <= until)
+    if not keys and mode == "live" and hours and not list_ok:
+        report(mode=mode, errors=1, error="NOAA no respondió al listar los archivos GLM")
+        sys.exit("No se pudo consultar el archivo de NOAA (GOES-19). Se reintentará en la próxima ejecución.")
     print(f"{mode}: {len(keys)} archivos GLM entre {since:%Y-%m-%d %H:%M} y {until:%Y-%m-%d %H:%M} UTC · {len(locs)} ubicaciones · radio {radius:g} km")
 
-    found, errors, t0 = [], 0, time.time()
+    found, errors, t0, failed, last_err = [], 0, time.time(), set(), None
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futs = {ex.submit(process, k, locs, lat0, lon0, radius): k for k in keys}
         for n, fu in enumerate(as_completed(futs), 1):
             try:
                 found += fu.result()
             except Exception as e:
-                errors += 1
+                errors += 1; failed.add(futs[fu]); last_err = f"{futs[fu].rsplit('/', 1)[-1]}: {e}"
                 print("Error en", futs[fu].rsplit("/", 1)[-1], e)
             if mode != "live" and n % 300 == 0:
                 print(f"  {n}/{len(keys)} archivos · {len(found)} destellos · {time.time() - t0:.0f} s")
+    # Cursor = último archivo procesado sin huecos; si un archivo falló, la próxima ejecución lo reintenta.
+    cursor = None
+    for k in keys:
+        if k in failed:
+            break
+        cursor = start_time(k).strftime("%Y-%m-%d %H:%M:%S")
 
     sent = 0
     for i in range(0, max(1, len(found)), 2000):         # lotes para no exceder el tamaño de la solicitud
         chunk = found[i:i + 2000]
         if not chunk and sent:
             break
+        last = i + 2000 >= len(found)
         r = json.loads(http(f"{a.api}{sep}action=glm_ingest", headers=hdr,
-                            data=json.dumps({"strikes": chunk, "files": len(keys), "mode": mode}).encode()))
+                            data=json.dumps({"strikes": chunk, "files": len(keys), "mode": mode, "errors": errors, "error": last_err,
+                                             **({"cursor": cursor} if last and cursor else {})}).encode()))
         sent += int(r.get("inserted") or 0)
     print(f"Listo: {len(found)} destellos dentro del radio, {sent} nuevos registrados, {errors} archivos con error.")
 
