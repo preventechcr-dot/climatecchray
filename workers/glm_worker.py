@@ -15,6 +15,7 @@ Uso normal (cada 5 minutos; continúa desde el último archivo procesado, hasta 
 
 Recuperar un periodo pasado (hora local de Costa Rica, UTC-6 salvo que indique --utc-offset):
     python3 glm_worker.py URL_API CLAVE_GLM --desde "2026-11-30 17:00" --hasta "2026-12-01 03:00"
+    (también acepta solo la fecha: --desde 2026-11-30 --hasta 2026-12-01 → del 30 a las 00:00 al 1 a las 23:59)
 
 URL_API y CLAVE_GLM están en WordPress → Climatecch → Ajustes / Instalación y ayuda.
 """
@@ -82,6 +83,22 @@ def read_var(f, name):
     a = np.asarray(raw, dtype="float64") * sf + off
     a[isfill] = np.nan
     return a
+
+
+def parse_local(txt, tz, end=False):
+    """Acepta «2026-11-30», «2026-11-30 17:00», «2026-11-30 17», «30/11/2026 17:00», «2026-11-30T17:00».
+    Solo fecha: desde = 00:00 · hasta = 23:59 de ese día."""
+    t = " ".join(str(txt).strip().replace("T", " ").split())
+    for fmt, date_only in (("%Y-%m-%d %H:%M", False), ("%Y-%m-%d %H:%M:%S", False), ("%Y-%m-%d %H", False), ("%Y-%m-%d", True),
+                           ("%d/%m/%Y %H:%M", False), ("%d/%m/%Y %H", False), ("%d/%m/%Y", True), ("%d-%m-%Y %H:%M", False), ("%d-%m-%Y", True)):
+        try:
+            d = datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+        if date_only and end:
+            d = d.replace(hour=23, minute=59)
+        return d.replace(tzinfo=tz).astimezone(timezone.utc)
+    sys.exit(f"No se entiende la fecha «{txt}». Use AAAA-MM-DD o AAAA-MM-DD HH:MM, por ejemplo 2026-11-30 o 2026-11-30 17:00.")
 
 
 def haversine(lat1, lon1, lat2, lon2):
@@ -155,10 +172,16 @@ def main():
     now = datetime.now(timezone.utc)
     tz = timezone(timedelta(hours=a.utc_offset))
     if a.desde:
-        since = datetime.strptime(a.desde.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=tz).astimezone(timezone.utc)
-        until = datetime.strptime(a.hasta.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=tz).astimezone(timezone.utc) if a.hasta else now
+        since = parse_local(a.desde, tz)
+        until = min(parse_local(a.hasta, tz, end=True), now) if a.hasta and a.hasta.strip() else now
+        if until <= since:
+            sys.exit("«hasta» debe ser posterior a «desde».")
         if until - since > timedelta(hours=MAX_BACKFILL_H):
-            sys.exit(f"El periodo supera {MAX_BACKFILL_H} h. Divídalo en partes.")
+            # En lugar de fallar, procesa los primeros 36 h e indica desde dónde continuar.
+            until = since + timedelta(hours=MAX_BACKFILL_H)
+            nxt = until.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+            print(f"El periodo supera {MAX_BACKFILL_H} h: se procesan las primeras {MAX_BACKFILL_H} h. "
+                  f"Para continuar, ejecute de nuevo con «desde» = {nxt}.")
         mode = "recuperacion"
     else:
         # Continúa desde el último archivo procesado (cursor guardado en WordPress), aunque GitHub haya retrasado la ejecución.
