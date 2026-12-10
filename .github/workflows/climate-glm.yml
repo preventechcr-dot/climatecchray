@@ -1,12 +1,13 @@
-name: Climatecch · detector de rayos GOES-19 GLM
+name: Climatech · detector de rayos GOES-19 GLM
 
 # Revisa cada 5 minutos los destellos de rayo del satélite GOES-19 (NOAA) cerca de cada ubicación
-# y los registra en el plugin. También permite recuperar un periodo pasado desde la pestaña Actions
+# y los registra en el plugin. En cada ejecución también da el «latido» de Climatech: el sitio ejecuta las
+# alertas, la estación, GloFAS, los ciclones, los informes y los reintentos de correo aunque nadie lo visite. También permite recuperar un periodo pasado desde la pestaña Actions
 # (botón «Run workflow», con «desde» y «hasta» en hora local de Costa Rica).
 #
 # Secrets requeridos (Settings → Secrets and variables → Actions):
-#   CLIMATECCH_API_URL  URL de la API (WordPress → Climatecch → Instalación y ayuda, sección 6)
-#   CLIMATECCH_GLM_KEY  Clave del detector de rayos (WordPress → Climatecch → Ajustes)
+#   CLIMATECCH_API_URL  URL de la API (WordPress → Climatech → Instalación y ayuda, sección 6)
+#   CLIMATECCH_GLM_KEY  Clave del detector de rayos (WordPress → Climatech → Ajustes)
 #
 # Minutos de GitHub Actions: en un repositorio PÚBLICO son gratuitos e ilimitados. Este repositorio solo
 # contiene el script; las claves quedan en los Secrets y nunca se publican.
@@ -55,3 +56,13 @@ jobs:
           else
             python workers/glm_worker.py "$API" "$KEY"
           fi
+
+      - name: Latido de Climatech (alertas, informes y GloFAS sin el panel abierto)
+        if: always()
+        env:
+          API: ${{ secrets.CLIMATECCH_API_URL }}
+          KEY: ${{ secrets.CLIMATECCH_GLM_KEY }}
+        run: |
+          if [ -z "$API" ] || [ -z "$KEY" ]; then echo "Faltan los secrets"; exit 0; fi
+          SEP="?"; case "$API" in *\?*) SEP="&";; esac
+          curl -sS -m 285 -H "X-Worker-Key: $KEY" "${API}${SEP}action=tick&src=github" || echo "Aviso: el sitio no respondió al latido (se reintenta en la próxima ejecución)"
